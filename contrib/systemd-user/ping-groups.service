@@ -1,0 +1,17 @@
+# User unit for running the bot without the NixOS module; see README.
+[Unit]
+Description=Ping groups Discord bot
+After=network-online.target
+ConditionPathExists=%h/.config/ping-groups/token
+
+[Service]
+ExecStart=%h/.local/share/ping-groups/bin/ping-groups -config %h/.config/ping-groups/config.toml
+# The bot reads $CREDENTIALS_DIRECTORY/token and $STATE_DIRECTORY/state.json.
+Environment=CREDENTIALS_DIRECTORY=%h/.config/ping-groups
+StateDirectory=ping-groups
+Restart=on-failure
+RestartSec=10
+UMask=0077
+
+[Install]
+WantedBy=default.target

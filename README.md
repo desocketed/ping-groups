@@ -34,6 +34,24 @@ creating the file starts it. State lives in `/var/lib/ping-groups/state.json`.
 An optional `/etc/ping-groups/config.toml` takes `log_level`, `token_file` and
 `data_path`.
 
+## Without the NixOS module
+
+As a systemd user service (units in `contrib/systemd-user/`):
+
+```sh
+nix build github:desocketed/ping-groups -o ~/.local/share/ping-groups  # also a GC root
+mkdir -p ~/.config/systemd/user
+cp contrib/systemd-user/ping-groups.* ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now ping-groups.path ping-groups.service
+loginctl enable-linger "$USER"  # keep it running after logout
+```
+
+It stays off until `~/.config/ping-groups/token` exists (mode 0600); creating
+the file starts it. State lives in `~/.local/state/ping-groups/state.json`;
+`~/.config/ping-groups/config.toml` is optional, as above. Rerun `nix build`
+and `systemctl --user restart ping-groups` to update.
+
 ## Development
 
 ```sh
