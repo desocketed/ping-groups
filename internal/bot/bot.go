@@ -1,0 +1,362 @@
+// Package bot wires the interactions to the store, the timers and Discord.
+package bot
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/disgoorg/disgo/discord"
+	"github.com/disgoorg/disgo/events"
+	"github.com/disgoorg/disgo/rest"
+	"github.com/disgoorg/snowflake/v2"
+
+	"ping-groups/internal/button"
+	"ping-groups/internal/card"
+	"ping-groups/internal/command"
+	"ping-groups/internal/group"
+	"ping-groups/internal/logging"
+	"ping-groups/internal/scheduler"
+	"ping-groups/internal/store"
+)
+
+// RoleHeadroom is the role count at which creation is refused; Discord caps at 250.
+const RoleHeadroom = 240
+
+var errRoleCap = errors.New("this server is too close to Discord's 250-role limit")
+
+// API is the REST surface the bot uses.
+type API interface {
+	GetRoles(guild snowflake.ID, opts ...rest.RequestOpt) ([]discord.Role, error)
+	CreateRole(guild snowflake.ID, role discord.RoleCreate, opts ...rest.RequestOpt) (*discord.Role, error)
+	DeleteRole(guild, role snowflake.ID, opts ...rest.RequestOpt) error
+	AddMemberRole(guild, user, role snowflake.ID, opts ...rest.RequestOpt) error
+	RemoveMemberRole(guild, user, role snowflake.ID, opts ...rest.RequestOpt) error
+	CreateMessage(channel snowflake.ID, m discord.MessageCreate, opts ...rest.RequestOpt) (*discord.Message, error)
+	UpdateMessage(channel, message snowflake.ID, m discord.MessageUpdate, opts ...rest.RequestOpt) (*discord.Message, error)
+	CreateDMChannel(user snowflake.ID, opts ...rest.RequestOpt) (*discord.DMChannel, error)
+}
+
+// Bot serialises every change behind one lock: the store is not concurrent.
+type Bot struct {
+	mu    sync.Mutex
+	api   API
+	st    *store.Store
+	clock scheduler.Clock
+	sched *scheduler.Scheduler
+}
+
+func New(api API, st *store.Store, clock scheduler.Clock) *Bot {
+	return &Bot{api: api, st: st, clock: clock, sched: scheduler.New(clock)}
+}
+
+func endKey(role snowflake.ID) string { return "end:" + role.String() }
+
+func remindKey(role, user snowflake.ID) string {
+	return "remind:" + role.String() + ":" + user.String()
+}
+
+// Arm schedules the expiry of g and its reminders.
+func (b *Bot) Arm(g group.Group) {
+	b.sched.At(endKey(g.Role), g.EndsAt, func() { b.Expire(g.Role) })
+	for _, r := range g.Reminders {
+		b.armReminder(g, r)
+	}
+}
+
+func (b *Bot) armReminder(g group.Group, r group.Reminder) {
+	b.sched.At(remindKey(g.Role, r.User), g.EndsAt.Add(-r.Lead), func() { b.remind(g.Role, r.User) })
+}
+
+// Expire ends the group: the card goes grey, the role goes away. Repeat calls
+// do nothing. A role that fails to delete stays stored for the orphan sweep.
+func (b *Bot) Expire(role snowflake.ID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.st.Group(role)
+	if !ok {
+		return
+	}
+	log := slog.With(logging.KeyGuild, g.Guild, logging.KeyRole, role)
+	b.sched.Cancel(endKey(role))
+	for _, r := range g.Reminders {
+		b.sched.Cancel(remindKey(role, r.User))
+	}
+	if err := b.st.DropGroup(role); err != nil {
+		log.Error("drop group", logging.KeyErr, err)
+		return
+	}
+	if _, err := b.api.UpdateMessage(g.Channel, g.Message, card.Update(g, true)); err != nil &&
+		!rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownMessage, rest.JSONErrorCodeUnknownChannel) {
+		log.Warn("grey out card", logging.KeyErr, err)
+	}
+	if err := b.api.DeleteRole(g.Guild, role); err != nil && !rest.IsJSONErrorCode(err, rest.JSONErrorCodeUnknownRole) {
+		log.Warn("delete role, left for the sweep", logging.KeyErr, err)
+		return
+	}
+	if err := b.st.Forget(role); err != nil {
+		log.Error("forget role", logging.KeyErr, err)
+	}
+	log.Info("group ended")
+}
+
+func (b *Bot) remind(role, user snowflake.ID) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.st.Group(role)
+	if !ok {
+		return
+	}
+	g.Remind(user, 0)
+	if err := b.st.PutGroup(g); err != nil {
+		slog.Error("clear reminder", logging.KeyRole, role, logging.KeyErr, err)
+	}
+	log := slog.With(logging.KeyRole, role, logging.KeyUser, user)
+	dm, err := b.api.CreateDMChannel(user)
+	if err != nil {
+		log.Warn("open dm", logging.KeyErr, err)
+		return
+	}
+	text := fmt.Sprintf("**%s** ends %s: %s", g.Name,
+		discord.FormattedTimestampMention(g.EndsAt.Unix(), discord.TimestampStyleRelative),
+		discord.MessageURL(g.Guild, g.Channel, g.Message))
+	if _, err := b.api.CreateMessage(dm.ID(), discord.MessageCreate{Content: text}); err != nil {
+		log.Warn("send reminder", logging.KeyErr, err)
+	}
+}
+
+func ephemeral(text string) discord.MessageCreate {
+	return discord.MessageCreate{Content: text, Flags: discord.MessageFlagEphemeral}
+}
+
+// OnCommand answers /ping create with the create modal.
+func (b *Bot) OnCommand(e *events.ApplicationCommandInteractionCreate) {
+	d := e.SlashCommandInteractionData()
+	if d.CommandName() != command.Name || d.SubCommandName == nil || *d.SubCommandName != command.Create {
+		return
+	}
+	if err := e.Modal(command.Modal()); err != nil {
+		slog.Warn("open create modal", logging.KeyErr, err)
+	}
+}
+
+// OnModal handles the create and ping modals.
+func (b *Bot) OnModal(e *events.ModalSubmitInteractionCreate) {
+	if e.Data.CustomID == command.ModalID {
+		b.create(e)
+		return
+	}
+	a, role, err := button.Parse(e.Data.CustomID)
+	if err != nil || a != button.PingSubmit {
+		return
+	}
+	b.mu.Lock()
+	_, ok := b.st.Group(role)
+	b.mu.Unlock()
+	msg := button.PingMessage(e.Data, role, e.User().ID)
+	if !ok {
+		msg = ephemeral(ended)
+	}
+	if err := e.CreateMessage(msg); err != nil {
+		slog.Warn("ping", logging.KeyRole, role, logging.KeyErr, err)
+	}
+}
+
+func (b *Bot) create(e *events.ModalSubmitInteractionCreate) {
+	g, err := command.Parse(e.Data, b.clock.Now())
+	if err != nil {
+		_ = e.CreateMessage(ephemeral(err.Error()))
+		return
+	}
+	guild := e.GuildID()
+	if guild == nil {
+		return
+	}
+	g.Guild, g.Channel, g.Creator = *guild, e.Channel().ID(), e.User().ID
+	if err := e.DeferCreateMessage(true); err != nil {
+		slog.Warn("defer create", logging.KeyErr, err)
+		return
+	}
+	answer := "Created **" + g.Name + "**."
+	if err := b.start(&g); err != nil {
+		slog.Warn("create group", logging.KeyGuild, g.Guild, logging.KeyErr, err)
+		answer = "Could not create the group: " + err.Error()
+	}
+	if _, err := e.Client().Rest.UpdateInteractionResponse(e.ApplicationID(), e.Token(),
+		discord.MessageUpdate{Content: &answer}); err != nil {
+		slog.Warn("answer create", logging.KeyErr, err)
+	}
+}
+
+// start makes the role, records it at once, posts the card and arms the timers.
+func (b *Bot) start(g *group.Group) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	roles, err := b.api.GetRoles(g.Guild)
+	if err != nil {
+		return err
+	}
+	if len(roles) >= RoleHeadroom {
+		return errRoleCap
+	}
+	none := discord.Permissions(0)
+	r, err := b.api.CreateRole(g.Guild, discord.RoleCreate{Name: g.Name, Permissions: &none, Mentionable: true})
+	if err != nil {
+		return err
+	}
+	g.Role = r.ID
+	if err := b.st.AddRole(g.Guild, g.Role); err != nil {
+		return err
+	}
+	m, err := b.api.CreateMessage(g.Channel, card.Create(*g))
+	if err != nil {
+		_ = b.api.DeleteRole(g.Guild, g.Role)
+		_ = b.st.Forget(g.Role)
+		return err
+	}
+	g.Message = m.ID
+	if err := b.st.PutGroup(*g); err != nil {
+		return err
+	}
+	b.Arm(*g)
+	slog.Info("group created", logging.KeyGuild, g.Guild, logging.KeyRole, g.Role)
+	return nil
+}
+
+// OnComponent handles the card's buttons and remind select.
+func (b *Bot) OnComponent(e *events.ComponentInteractionCreate) {
+	a, role, err := button.Parse(e.Data.CustomID())
+	if err != nil {
+		return
+	}
+	if a == button.Ping {
+		b.mu.Lock()
+		g, ok := b.st.Group(role)
+		b.mu.Unlock()
+		if ok {
+			err = e.Modal(button.PingModal(g))
+		} else {
+			err = e.CreateMessage(ephemeral(ended))
+		}
+		if err != nil {
+			slog.Warn("open ping modal", logging.KeyErr, err)
+		}
+		return
+	}
+	if a == button.End {
+		b.end(e, role)
+		return
+	}
+	user := e.User().ID
+	var answer string
+	switch a {
+	case button.Join:
+		answer = b.member(e, role, user, true)
+	case button.Leave:
+		answer = b.member(e, role, user, false)
+	case button.Remind:
+		answer = b.setReminder(e, role, user)
+	}
+	if answer != "" {
+		if err := e.CreateMessage(ephemeral(answer)); err != nil {
+			slog.Warn("answer component", logging.KeyErr, err)
+		}
+	}
+}
+
+const ended = "This group has ended."
+
+// reply turns a domain error into an ephemeral answer.
+func reply(err error) string {
+	s := err.Error()
+	return strings.ToUpper(s[:1]) + s[1:] + "."
+}
+
+// member joins or leaves and answers with the updated card, or with text.
+func (b *Bot) member(e *events.ComponentInteractionCreate, role, user snowflake.ID, join bool) string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.st.Group(role)
+	if !ok {
+		return ended
+	}
+	change, apply := g.Leave, b.api.RemoveMemberRole
+	if join {
+		change, apply = g.Join, b.api.AddMemberRole
+	}
+	if err := change(user); err != nil {
+		return reply(err)
+	}
+	if err := apply(g.Guild, user, role); err != nil {
+		slog.Warn("toggle role", logging.KeyRole, role, logging.KeyUser, user, logging.KeyErr, err)
+		return "Discord refused the role change."
+	}
+	if err := b.st.PutGroup(g); err != nil {
+		return reply(err)
+	}
+	if err := e.UpdateMessage(card.Update(g, false)); err != nil {
+		slog.Warn("update card", logging.KeyRole, role, logging.KeyErr, err)
+	}
+	return ""
+}
+
+func (b *Bot) setReminder(e *events.ComponentInteractionCreate, role, user snowflake.ID) string {
+	values := e.StringSelectMenuInteractionData().Values
+	if len(values) == 0 {
+		return "Pick a reminder."
+	}
+	lead, err := button.Lead(values[0])
+	if err != nil {
+		return reply(err)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	g, ok := b.st.Group(role)
+	if !ok {
+		return ended
+	}
+	g.Remind(user, lead)
+	if err := b.st.PutGroup(g); err != nil {
+		return reply(err)
+	}
+	b.sched.Cancel(remindKey(role, user))
+	if lead == 0 {
+		return "Reminder cleared."
+	}
+	b.armReminder(g, group.Reminder{User: user, Lead: lead})
+	return fmt.Sprintf("You will get a DM %s before the end.", short(lead))
+}
+
+// CanEnd is the creator or anyone with Manage Messages.
+func CanEnd(g group.Group, user snowflake.ID, perms discord.Permissions) bool {
+	return user == g.Creator || perms.Has(discord.PermissionManageMessages)
+}
+
+func (b *Bot) end(e *events.ComponentInteractionCreate, role snowflake.ID) {
+	b.mu.Lock()
+	g, ok := b.st.Group(role)
+	b.mu.Unlock()
+	var perms discord.Permissions
+	if m := e.Member(); m != nil {
+		perms = m.Permissions
+	}
+	switch {
+	case !ok:
+		_ = e.CreateMessage(ephemeral("This group has already ended."))
+	case !CanEnd(g, e.User().ID, perms):
+		_ = e.CreateMessage(ephemeral("Only the creator or a moderator can end this group."))
+	default:
+		if err := e.DeferUpdateMessage(); err != nil {
+			slog.Warn("defer end", logging.KeyErr, err)
+		}
+		b.Expire(role)
+	}
+}
+
+// short prints 15m or 1h rather than 15m0s or 1h0m0s.
+func short(d time.Duration) string {
+	return strings.TrimSuffix(strings.TrimSuffix(d.String(), "0s"), "0m")
+}
