@@ -1,0 +1,41 @@
+{
+  description = "Discord bot for short-lived ping groups";
+
+  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+  outputs =
+    { self, nixpkgs }:
+    let
+      systems = [
+        "x86_64-linux"
+        "aarch64-linux"
+      ];
+      forAll = f: nixpkgs.lib.genAttrs systems (s: f nixpkgs.legacyPackages.${s});
+    in
+    {
+      packages = forAll (pkgs: {
+        default = pkgs.buildGoModule {
+          pname = "ping-groups";
+          version = "0.1.0";
+          src = self;
+          vendorHash = "sha256-MH7RIG4hrlykWtWtGWYzsncGlrZH1cFFrN3M7dBWAlI=";
+          env.CGO_ENABLED = 0;
+          meta.mainProgram = "ping-groups";
+        };
+      });
+
+      devShells = forAll (pkgs: {
+        default = pkgs.mkShell {
+          packages = [
+            pkgs.go
+            pkgs.gopls
+            pkgs.go-tools
+          ];
+        };
+      });
+
+      nixosModules.default = import ./nix/module.nix self;
+
+      formatter = forAll (pkgs: pkgs.nixfmt);
+    };
+}
